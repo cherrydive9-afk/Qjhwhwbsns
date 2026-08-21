@@ -1,0 +1,252 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+
+      # ==============================
+      # RDP CONFIGURATION
+      # ==============================
+      - name: Configure Core RDP Settings
+        shell: powershell
+        run: |
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" `
+            -Value 0 `
+            -Force
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" `
+            -Value 0 `
+            -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+
+          netsh advfirewall firewall add rule `
+            name="RDP-Tailscale" `
+            dir=in `
+            action=allow `
+            protocol=TCP `
+            localport=3389
+
+          Restart-Service TermService -Force
+
+      # ==============================
+      # CREATE RDP USER
+      # ==============================
+      - name: Create RDP User
+        shell: powershell
+        run: |
+          $chars = (
+            [char[]](65..90) +
+            [char[]](97..122) +
+            [char[]](48..57)
+          )
+
+          $password = -join (
+            $chars |
+            Get-Random -Count 16 |
+            ForEach-Object { [char]$_ }
+          )
+
+          $securePassword = ConvertTo-SecureString `
+            $password `
+            -AsPlainText `
+            -Force
+
+          New-LocalUser `
+            -Name "RDP" `
+            -Password $securePassword `
+            -AccountNeverExpires
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "RDP"
+
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP"
+
+          "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+      # ==============================
+      # GPU DETECTION
+      # ==============================
+      - name: Detect GPU
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "          GPU INFORMATION"
+          Write-Host "======================================"
+
+          $gpu = Get-CimInstance Win32_VideoController
+
+          if ($gpu) {
+              foreach ($device in $gpu) {
+                  Write-Host ""
+                  Write-Host "GPU Name:        $($device.Name)"
+                  Write-Host "Video Processor: $($device.VideoProcessor)"
+                  Write-Host "Adapter RAM:     $($device.AdapterRAM)"
+                  Write-Host "Driver Version:  $($device.DriverVersion)"
+                  Write-Host "Status:          $($device.Status)"
+              }
+          }
+          else {
+              Write-Host "No video controller detected."
+          }
+
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "        WINDOWS DISPLAY DEVICES"
+          Write-Host "======================================"
+
+          Get-PnpDevice -Class Display |
+            Select-Object Status, FriendlyName, InstanceId |
+            Format-Table -AutoSize
+
+      # ==============================
+      # SAFE DIRECTX CHECK
+      # ==============================
+      - name: Check DirectX
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "          DIRECTX CHECK"
+          Write-Host "======================================"
+
+          $dxdiagPath = "$env:TEMP\dxdiag.txt"
+
+          try {
+              Start-Process `
+                -FilePath "dxdiag.exe" `
+                -ArgumentList "/t:$dxdiagPath" `
+                -Wait `
+                -NoNewWindow
+
+              Start-Sleep -Seconds 2
+
+              if (Test-Path $dxdiagPath) {
+                  Write-Host "DXDIAG created successfully."
+
+                  Get-Content $dxdiagPath |
+                    Select-String `
+                      "Card name|Manufacturer|Chip type|Display Memory|Driver Model"
+              }
+              else {
+                  Write-Host "DXDIAG did not create an output file."
+                  Write-Host "Continuing without DXDIAG."
+              }
+          }
+          catch {
+              Write-Host "DXDIAG could not be executed."
+              Write-Host "Continuing without DXDIAG."
+          }
+
+      # ==============================
+      # INSTALL TAILSCALE
+      # ==============================
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
+
+          Start-Process `
+            msiexec.exe `
+            -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" `
+            -Wait
+
+          Remove-Item `
+            $installerPath `
+            -Force
+
+      # ==============================
+      # TAILSCALE CONNECTION
+      # ==============================
+      - name: Establish Tailscale Connection
+        shell: powershell
+        run: |
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tailscale up `
+            --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 12; $i++) {
+
+              $tsIP = (& $tailscale ip -4 | Select-Object -First 1).Trim()
+
+              if ($tsIP) {
+                  break
+              }
+
+              Write-Host "Waiting for Tailscale IP..."
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP was not assigned."
+              exit 1
+          }
+
+          Write-Host "Tailscale IP: $tsIP"
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      # ==============================
+      # TEST RDP
+      # ==============================
+      - name: Verify RDP Accessibility
+        shell: powershell
+        run: |
+          Write-Host "Testing RDP..."
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
+
+          if ($result.TcpTestSucceeded) {
+              Write-Host "RDP port 3389 is reachable."
+          }
+          else {
+              Write-Host "RDP port 3389 is not reachable yet."
+          }
+
+      # ==============================
+      # KEEP RUNNER ACTIVE
+      # ==============================
+      - name: Maintain Connection
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "             RDP ACCESS"
+          Write-Host "======================================"
+          Write-Host "Address:  $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "======================================"
+          Write-Host ""
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+          }
